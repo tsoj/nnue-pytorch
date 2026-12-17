@@ -495,8 +495,10 @@ namespace binpack
             return nextRef(chunk);
         }
 
-        // Valid until the next read or reset of this ChunkReader.
-        [[nodiscard]] const TrainingDataEntry& nextRef(std::vector<unsigned char>& chunk)
+        // Valid until the next read or reset of this ChunkReader. All entries of a chunk are
+        // from one file, source_kind is what is known about it.
+        [[nodiscard]] const TrainingDataEntry& nextRef(std::vector<unsigned char>& chunk,
+                                                       std::uint8_t source_kind = 0)
         {
             if (m_movelistReader.has_value() && m_movelistReader->hasNext())
             {
@@ -512,7 +514,8 @@ namespace binpack
                 return entry;
             }
 
-            const auto entry = readEntry(chunk);
+            auto entry = readEntry(chunk);
+            entry.source_kind = source_kind;
 
             const std::uint16_t numPlies = readPlies(chunk);
             const auto& reader = m_movelistReader.emplace(
