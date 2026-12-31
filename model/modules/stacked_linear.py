@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -27,6 +29,29 @@ def split_subnets(layer: nn.Linear, subnets: int) -> list[nn.Linear]:
         part.bias.copy_(bias)
         layers.append(part)
     return layers
+
+
+def grouped_subnets(
+    xs: Sequence[torch.Tensor],
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    ls_indices: torch.Tensor,
+    count: int,
+) -> torch.Tensor:
+    """grouped_l1 of every subnet on its own input: (batch, subnets * out), rows ordered by stack, then subnet.
+
+    The kernels are made for about 32 outputs. With the 128 of four subnets in one call they are 4.5 times
+    slower than with four calls (A6000, 1024 inputs). unbind and not slices: its backward is a single stack.
+    """
+    weights = weight.view(count, len(xs), -1, weight.shape[1]).unbind(1)
+    biases = bias.view(count, len(xs), -1).unbind(1)
+    return torch.cat(
+        [
+            grouped_l1(x, w.flatten(0, 1), b.flatten(), ls_indices, count)
+            for x, w, b in zip(xs, weights, biases)
+        ],
+        dim=1,
+    )
 
 
 class StackedLinear(nn.Module):
@@ -230,13 +255,24 @@ class SubnetStackedLinear(StackedLinear):
         weight, bias = self.effective_weights(fake_quantize_weights)
 
         if x.is_cuda and grouped_l1_preferred(self.count):
-            # One bucketed matmul for all subnets, with a block-diagonal weight.
-            flat_x = x.flatten(1)
-            diagonal = self.block_diagonal(weight)
-            if grouped_l1_applicable(flat_x, diagonal, bias, self.count):
-                return grouped_l1(flat_x, diagonal, bias, ls_indices, self.count).view(
-                    -1, n, out
-                )
+            if n * out <= 32:
+                # One bucketed matmul for all subnets, with a block-diagonal weight. For the
+                # single output of a subnet this is about 4 times faster than separate calls.
+                flat_x = x.flatten(1)
+                diagonal = self.block_diagonal(weight)
+                if grouped_l1_applicable(flat_x, diagonal, bias, self.count):
+                    return grouped_l1(
+                        flat_x, diagonal, bias, ls_indices, self.count
+                    ).view(-1, n, out)
+            elif grouped_l1_applicable(
+                x[:, 0],
+                weight[: self.count * out],
+                bias[: self.count * out],
+                self.count,
+            ):
+                return grouped_subnets(
+                    x.unbind(1), weight, bias, ls_indices, self.count
+                ).view(-1, n, out)
 
         weight = weight.view(self.count, n, out, self.in_features)
         bias = bias.view(self.count, n, out)
@@ -269,8 +305,11 @@ class FactorizedStackedLinear(StackedLinear):
         count: int,
         quantization: QuantizationManager,
         layer_key: str,
+        subnets: int = 1,
     ):
+        """`subnets`: that many layers on the same input, their outputs next to each other in out_features."""
         super().__init__(in_features, out_features, count, quantization, layer_key)
+        self.subnets = subnets
 
         self.factorized_linear = nn.Linear(in_features, out_features)
         self.zero_virtual_weights()
@@ -305,6 +344,14 @@ class FactorizedStackedLinear(StackedLinear):
         if grouped_l1_preferred(self.count) and grouped_l1_applicable(
             x, merged_weight, merged_bias, self.count
         ):
+            if self.subnets > 1:
+                return grouped_subnets(
+                    [x] * self.subnets,
+                    merged_weight,
+                    merged_bias,
+                    ls_indices,
+                    self.count,
+                )
             return grouped_l1(x, merged_weight, merged_bias, ls_indices, self.count)
         if grouped_l1_preferred(self.count) and _padded.applicable(
             x, merged_weight, merged_bias

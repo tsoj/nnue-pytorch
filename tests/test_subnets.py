@@ -136,8 +136,8 @@ def test_cuda_matches_cpu(monkeypatch):
         error = (q.grad.cpu() - p.grad).norm() / p.grad.norm().clamp_min(1e-6)
         assert error < 1e-3, (name, float(error))
     if kernel is not None and stacked_linear.grouped_l1_preferred(COUNT):
-        # l1 and l2 at least: a silent fallback would only show as slow training
-        assert len(calls) >= 2
+        # l1 and l2 for every subnet, the output for all: other ways only show as slow training
+        assert len(calls) == 2 * N + 1
 
 
 @pytest.mark.parametrize("num_subnets", [1, N])

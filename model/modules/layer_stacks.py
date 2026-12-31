@@ -70,6 +70,7 @@ class LayerStacks(nn.Module):
             raw_count,
             quantization,
             "ls_l1",
+            self.num_subnets,
         )
         self.l2 = SubnetStackedLinear(
             self.L2 * 2, self.L3, self.num_subnets, raw_count, quantization, "ls_l2"
