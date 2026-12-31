@@ -6,7 +6,7 @@ from torch import nn
 from ..quantize import QuantizationManager
 from .config import LayerStacksConfig
 from .stack_table import table_from_str
-from .stacked_linear import FactorizedStackedLinear, StackedLinear
+from .stacked_linear import FactorizedStackedLinear, SubnetStackedLinear
 
 # Number of states of each layer-stack key (see LayerStacksConfig.ls_keys)
 STACK_KEY_STATES = {"piececount": 8, "queen": 4, "pawnhalf": 3, "manyoffi": 2}
@@ -54,19 +54,34 @@ class LayerStacks(nn.Module):
         self.L1 = config.L1
         self.L2 = config.L2
         self.L3 = config.L3
+        self.num_subnets = config.num_subnets
+        assert self.num_subnets >= 1, self.num_subnets
         self.quantization = quantization
 
         # Factorizer only for the first layer because later
         # there's a non-linearity and factorization breaks.
         # This is by design. The weights in the further layers should be
         # able to diverge a lot.
+        # All subnets read the same input, so their first layers are one wide layer
+        # (rows ordered by stack, then subnet). Stacks start out equal, subnets do not.
         self.l1 = FactorizedStackedLinear(
-            2 * self.L1 // 2, self.L2, raw_count, quantization, "ls_l1"
+            2 * self.L1 // 2,
+            self.num_subnets * self.L2,
+            raw_count,
+            quantization,
+            "ls_l1",
         )
-        self.l2 = StackedLinear(self.L2 * 2, self.L3, raw_count, quantization, "ls_l2")
+        self.l2 = SubnetStackedLinear(
+            self.L2 * 2, self.L3, self.num_subnets, raw_count, quantization, "ls_l2"
+        )
 
-        self.output = StackedLinear(
-            self.L2 * 2 + self.L3 * 2, 1, raw_count, quantization, "ls_output"
+        self.output = SubnetStackedLinear(
+            self.L2 * 2 + self.L3 * 2,
+            1,
+            self.num_subnets,
+            raw_count,
+            quantization,
+            "ls_output",
         )
         if count != raw_count:
             for layer in (self.l1, self.l2, self.output):
@@ -90,10 +105,13 @@ class LayerStacks(nn.Module):
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
     ):
-        l1c_ = self.l1(x, ls_indices, fake_quantize_weights)
+        # (batch, subnet, neuron) from here on
+        l1c_ = self.l1(x, ls_indices, fake_quantize_weights).view(
+            -1, self.num_subnets, self.L2
+        )
 
         # Extract the short-path skip connection before fake quantization
-        l1x_out = l1c_[:, -2].view(-1, 1) - l1c_[:, -1].view(-1, 1)
+        l1x_out = l1c_[..., -2:-1] - l1c_[..., -1:]
         l1x_ = l1c_
 
         l1_sqr = torch.pow(l1x_, 2.0)
@@ -105,7 +123,7 @@ class LayerStacks(nn.Module):
         if fake_quantize_acts:
             l1x_ = self.quantization.fake_quantize_ls_act(l1x_)
 
-        l1x_ = torch.cat([l1_sqr, l1x_], dim=1)
+        l1x_ = torch.cat([l1_sqr, l1x_], dim=-1)
         l1x_ = self.quantization.clip_ls_act(l1x_)
 
         l2c_ = self.l2(l1x_, ls_indices, fake_quantize_weights)
@@ -120,22 +138,23 @@ class LayerStacks(nn.Module):
         if fake_quantize_acts:
             l2x_ = self.quantization.fake_quantize_ls_act(l2x_)
 
-        l2x_ = torch.cat([l2_sqr, l2x_], dim=1)
+        l2x_ = torch.cat([l2_sqr, l2x_], dim=-1)
         l2x_ = self.quantization.clip_ls_act(l2x_)
 
-        l3_input = torch.cat([l1x_, l2x_], dim=1)
+        l3_input = torch.cat([l1x_, l2x_], dim=-1)
 
         l3c_ = self.output(l3_input, ls_indices, fake_quantize_weights)
 
         if fake_quantize_acts:
             l1x_out = self.quantization.fake_quantize_skip_act(l1x_out)
 
-        l3x_ = l3c_ + l1x_out
+        # One evaluation per subnet
+        l3x_ = (l3c_ + l1x_out).squeeze(-1)
         if fake_quantize_acts:
             l3x_ = self.quantization.fake_quantize_output(l3x_)
 
-        assert l3x_.shape[1] == 1, (
-            f"Expected output shape (batch_size, 1), got {l3x_.shape}"
+        assert l3x_.shape[1] == self.num_subnets, (
+            f"Expected output shape (batch_size, {self.num_subnets}), got {l3x_.shape}"
         )
         return l3x_
 

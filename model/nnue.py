@@ -492,9 +492,16 @@ class NNUE(nn.Module):
     @torch.no_grad()
     def val_step(self, batch, current_epoch, global_step):
         _ = current_epoch
-        loss = self.compute_loss(batch, global_step)
+        scorenet = self.compute_scorenet(batch, global_step)
+        mean_loss, subnet_loss = self.compute_loss_parts(scorenet, batch, global_step)
+        loss = self.combine_loss_parts(mean_loss, subnet_loss)
         self.loss_metrics["val_loss_epoch"].update(loss)
-        return {"val_loss": loss}
+        outputs = {"val_loss": loss}
+        if subnet_loss is not None:
+            # comparable to the val_loss of a single net
+            outputs["val_loss_subnet_mean"] = mean_loss
+            outputs["val_loss_single_subnet"] = subnet_loss
+        return outputs
 
     def prefetch_hook(self):
         """``hook(batch)`` for the loader's prefetch thread (DevicePrefetcher), or None: the
@@ -532,6 +539,21 @@ class NNUE(nn.Module):
         return self._distill_teachers
 
     def compute_loss(self, batch: tuple[Tensor, ...], current_step: int):
+        nnz_pen = float(getattr(self.config, "nnz_sparse_penalty", 0.0))
+        if nnz_pen > 0.0 and self.training:
+            scorenet, blk_max_mean = self.compute_scorenet(
+                batch, current_step, return_blk_max=True
+            )
+            loss = self.compute_loss_with_scorenet(scorenet, batch, current_step)
+            return loss + nnz_pen * blk_max_mean
+
+        scorenet = self.compute_scorenet(batch, current_step)
+        return self.compute_loss_with_scorenet(scorenet, batch, current_step)
+
+    def compute_scorenet(
+        self, batch: tuple[Tensor, ...], current_step: int, **kwargs
+    ):
+        """(batch, subnets) evaluations"""
         quantize = current_step >= self.config.fake_quant_warmup_steps
         (
             us,
@@ -542,22 +564,7 @@ class NNUE(nn.Module):
             _score,
             layer_stack_indices,
         ) = batch
-        nnz_pen = float(getattr(self.config, "nnz_sparse_penalty", 0.0))
-        if nnz_pen > 0.0 and self.training:
-            scorenet, blk_max_mean = self.model(
-                us,
-                them,
-                white_indices,
-                black_indices,
-                layer_stack_indices,
-                self.config.use_fake_act_quantization and quantize,
-                self.config.use_fake_weight_quantization and quantize,
-                return_blk_max=True,
-            )
-            loss = self.compute_loss_with_scorenet(scorenet, batch, current_step)
-            return loss + nnz_pen * blk_max_mean
-
-        scorenet = self.model(
+        return self.model(
             us,
             them,
             white_indices,
@@ -565,12 +572,26 @@ class NNUE(nn.Module):
             layer_stack_indices,
             self.config.use_fake_act_quantization and quantize,
             self.config.use_fake_weight_quantization and quantize,
+            **kwargs,
         )
-        return self.compute_loss_with_scorenet(scorenet, batch, current_step)
 
     def compute_loss_with_scorenet(
         self, scorenet: Tensor, batch: tuple[Tensor, ...], current_step: int
     ):
+        return self.combine_loss_parts(
+            *self.compute_loss_parts(scorenet, batch, current_step)
+        )
+
+    def combine_loss_parts(self, mean_loss: Tensor, subnet_loss: Tensor | None):
+        if subnet_loss is None:
+            return mean_loss
+        w = self.config.loss_params.subnet_loss_weight
+        return (1.0 - w) * mean_loss + w * subnet_loss
+
+    def compute_loss_parts(
+        self, scorenet: Tensor, batch: tuple[Tensor, ...], current_step: int
+    ) -> tuple[Tensor, Tensor | None]:
+        """The loss of the mean over the subnets and, with several, the mean of their own losses."""
         (
             _us,
             _them,
@@ -581,7 +602,8 @@ class NNUE(nn.Module):
             *_rest,
         ) = batch
 
-        scorenet = scorenet * self.model.quantization.nnue2score
+        subnet_scores = scorenet * self.model.quantization.nnue2score
+        scorenet = subnet_scores.mean(dim=1, keepdim=True)
 
         actual_lambda = self.lambda_scheduler(
             loss_params=self.config.loss_params,
@@ -615,7 +637,8 @@ class NNUE(nn.Module):
                     for tm in teachers:
                         te = tm(us, them, white_indices, black_indices, layer_stack_indices, True, True) * tm.quantization.nnue2score
                         t_sum = te if t_sum is None else (t_sum + te)
-                    t_avg = t_sum / float(len(teachers))
+                    # teachers with subnets return one evaluation for each
+                    t_avg = t_sum.mean(dim=1, keepdim=True) / float(len(teachers))
                     pf_teacher = _double_sigmoid(
                         t_avg, self.config.loss_params.in_offset, self.config.loss_params.in_scaling
                     )
@@ -629,5 +652,15 @@ class NNUE(nn.Module):
             actual_lambda,
             row_weight,
         )
+        if subnet_scores.shape[1] == 1:
+            return sf_loss, None
 
-        return sf_loss
+        subnet_loss = self._sf_loss_fn(
+            subnet_scores,
+            pf.expand_as(subnet_scores),
+            raw_outcome.expand_as(subnet_scores),
+            self.config.loss_params,
+            actual_lambda,
+            row_weight.expand_as(subnet_scores),
+        )
+        return sf_loss, subnet_loss

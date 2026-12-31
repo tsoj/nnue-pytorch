@@ -93,9 +93,9 @@ def eval_model_batch(
         layer_stack_indices,
     ) = batch.contents.get_tensors(device)
 
-    evals = [
-        v.item()
-        for v in model.forward(
+    # One evaluation per position and subnet, in the order of the engine's eval command
+    evals = (
+        model.forward(
             us,
             them,
             white_indices,
@@ -105,8 +105,8 @@ def eval_model_batch(
             fake_quantize_weights=fake_quantize,
         )
         * model.quantization.nnue2score
-    ]
-    return evals
+    )
+    return evals.flatten().tolist()
 
 
 re_nnue_eval = re.compile(
@@ -278,7 +278,8 @@ def compute_correlation(cmp_evals, ref_evals, fens, title, cmp_name, ref_name):
     }
 
 
-def eval_engine_batch(engine_path, net_path, fens):
+def eval_engine_batch(engine_path, net_path, fens, num_subnets=1):
+    """`num_subnets` evaluations per position."""
     if not fens:
         return []
     engine = subprocess.Popen(
@@ -295,7 +296,7 @@ def eval_engine_batch(engine_path, net_path, fens):
     query = "\n".join(parts)
     out = engine.communicate(input=query)[0]
     evals = re.findall(re_nnue_eval, out)
-    if len(evals) != len(fens):
+    if len(evals) != len(fens) * num_subnets:
         raise ValueError(
             f"number of evals returned by the engine doesn't match the number of fens. Got {len(evals)} evals and {len(fens)} fens. Output was:\n{out}"
         )
@@ -403,7 +404,7 @@ def run_smoke_test(
 
     data_loader.destroy_sparse_batch(b)
 
-    sf_evals = eval_engine_batch(engine_path, net_path, fens)
+    sf_evals = eval_engine_batch(engine_path, net_path, fens, nnue_model.num_subnets)
     if not sf_evals:
         raise RuntimeError("Stockfish returned no evaluation for starting position.")
     sf_eval = sf_evals[0]
@@ -517,7 +518,7 @@ def main():
         print(f"Processed {done} positions.")
         while done < cross_check_config.count:
             fens = filter_fens(next(fen_batch_provider))
-            all_fens += fens
+            all_fens += [f for f in fens for _ in range(nnue_model.num_subnets)]
 
             b = data_loader.get_sparse_batch_from_fens(
                 input_feature_name,
@@ -547,6 +548,7 @@ def main():
                 cross_check_config.engine,
                 net_path,
                 fens,
+                nnue_model.num_subnets,
             )
 
             done += len(fens)

@@ -17,6 +17,18 @@ except (ImportError, OSError, RuntimeError):
         return False
 
 
+@torch.no_grad()
+def split_subnets(layer: nn.Linear, subnets: int) -> list[nn.Linear]:
+    """The separate layer of each subnet, from the layer of one stack (see StackedLinear.at_index)."""
+    layers = []
+    for weight, bias in zip(layer.weight.chunk(subnets), layer.bias.chunk(subnets)):
+        part = nn.Linear(layer.in_features, len(bias))
+        part.weight.copy_(weight)
+        part.bias.copy_(bias)
+        layers.append(part)
+    return layers
+
+
 class StackedLinear(nn.Module):
     def __init__(
         self,
@@ -99,12 +111,10 @@ class StackedLinear(nn.Module):
         self.linear.weight.copy_(init_weight.repeat(self.count, 1))
         self.linear.bias.copy_(init_bias.repeat(self.count))
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        ls_indices: torch.Tensor,
-        fake_quantize_weights: bool = False,
-    ) -> torch.Tensor:
+    def effective_weights(
+        self, fake_quantize_weights: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Weight and bias of all stacks, with the group factors and (optionally) fake quantization applied."""
         weight = self.linear.weight
         bias = self.linear.bias
         ge = self.group_expansion()
@@ -122,6 +132,15 @@ class StackedLinear(nn.Module):
             bias = self.quantization.fake_quantize_weights(
                 bias, f"{self.layer_key}_bias"
             )
+        return weight, bias
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        ls_indices: torch.Tensor,
+        fake_quantize_weights: bool = False,
+    ) -> torch.Tensor:
+        weight, bias = self.effective_weights(fake_quantize_weights)
 
         if grouped_l1_preferred(self.count) and grouped_l1_applicable(
             x, weight, bias, self.count
@@ -168,6 +187,78 @@ class StackedLinear(nn.Module):
             layer.bias.add_(ge[1][begin:end])
 
         return layer
+
+
+class SubnetStackedLinear(StackedLinear):
+    """The same layer of `subnets` parallel subnets: (batch, subnets, in) -> (batch, subnets, out).
+
+    Subnets do not see each other's inputs. All their rows live in one (count * subnets * out, in) weight, ordered
+    by stack, then subnet, then output, so that a stack is still one contiguous block of rows and everything
+    defined on stacks (group factors, clipping, coalescing, at_index) applies as is. With one subnet the
+    parameters are exactly those of StackedLinear.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        subnets: int,
+        count: int,
+        quantization: QuantizationManager,
+        layer_key: str,
+    ):
+        super().__init__(
+            in_features, subnets * out_features, count, quantization, layer_key
+        )
+        self.subnets = subnets
+        self.subnet_out_features = out_features
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        ls_indices: torch.Tensor,
+        fake_quantize_weights: bool = False,
+    ) -> torch.Tensor:
+        n, out = self.subnets, self.subnet_out_features
+        if n == 1:
+            return (
+                super()
+                .forward(x.squeeze(1), ls_indices, fake_quantize_weights)
+                .unsqueeze(1)
+            )
+
+        weight, bias = self.effective_weights(fake_quantize_weights)
+
+        if x.is_cuda and grouped_l1_preferred(self.count):
+            # One bucketed matmul for all subnets, with a block-diagonal weight.
+            flat_x = x.flatten(1)
+            diagonal = self.block_diagonal(weight)
+            if grouped_l1_applicable(flat_x, diagonal, bias, self.count):
+                return grouped_l1(flat_x, diagonal, bias, ls_indices, self.count).view(
+                    -1, n, out
+                )
+
+        weight = weight.view(self.count, n, out, self.in_features)
+        bias = bias.view(self.count, n, out)
+        rows = torch.arange(x.shape[0], device=x.device)
+        stacks = ls_indices.flatten()
+        outputs = []
+        for i in range(n):
+            stacked = F.linear(
+                x[:, i], weight[:, i].flatten(0, 1), bias[:, i].flatten()
+            )
+            outputs.append(stacked.view(-1, self.count, out)[rows, stacks])
+        return torch.stack(outputs, dim=1)
+
+    def block_diagonal(self, weight: torch.Tensor) -> torch.Tensor:
+        """`weight` as a (count * subnets * out, subnets * in) weight for the concatenated subnet inputs."""
+        n, out = self.subnets, self.subnet_out_features
+        blocks = weight.view(self.count, n, out, self.in_features)
+        return (
+            torch.diag_embed(blocks.permute(0, 2, 3, 1))
+            .permute(0, 3, 1, 4, 2)
+            .reshape(self.count * n * out, n * self.in_features)
+        )
 
 
 class FactorizedStackedLinear(StackedLinear):

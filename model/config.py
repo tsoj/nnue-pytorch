@@ -116,6 +116,10 @@ class LossParams:
     """weight boost parameter 1 (default=0.0)"""
     w2: float = 0.5
     """weight boost parameter 2 (default=0.5)"""
+    subnet_loss_weight: float = 0.5
+    """With --num-subnets > 1, the loss is (1 - w) * loss(mean of the subnets) + w * mean of the subnets' own losses.
+    w = 0 only trains the ensemble and leaves the single subnets, of which the engine evaluates one per node,
+    unconstrained; w = 1 trains every subnet on its own (on a shared feature transformer)."""
     tb_remap_base: float = 4000.0
     """Tablebase score remapping base value (default=7000.0)"""
     tb_remap_scale: float = 4000.0

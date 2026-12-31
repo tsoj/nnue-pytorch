@@ -13,6 +13,11 @@ class LayerStacksConfig:
     """Size of second hidden layer."""
     L3: Annotated[int, tyro.conf.arg(name="l3")] = 32
     """Size of third hidden layer."""
+    num_subnets: Annotated[int, tyro.conf.arg(name="num-subnets")] = 1
+    """Number of parallel subnets on top of the shared feature transformer. Each has its own l1/l2/output layers of
+    the sizes --l2/--l3 (so those are per-subnet sizes), reads the whole feature transformer output, is initialized
+    independently, and outputs a full evaluation. They are trained jointly (see --subnet-loss-weight); the engine
+    evaluates one of them per node."""
     ls_factors: Annotated[str, tyro.conf.arg(name="ls-factors")] = (
         "piececount+queen:pawnhalf:manyoffi"
     )

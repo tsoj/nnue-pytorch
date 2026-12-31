@@ -182,6 +182,13 @@ class SimpleTrainer:
             if method is not None:
                 method(*args, **kwargs)
 
+    def _mean_over_ranks(self, value: torch.Tensor) -> float:
+        if self.world_size > 1:
+            value = value.clone()
+            dist.all_reduce(value, op=dist.ReduceOp.SUM)
+            value /= self.world_size
+        return value.item()
+
     def _move_batch_to_device(self, batch):
         return tuple(
             t.to(self.device, non_blocking=True) if isinstance(t, torch.Tensor) else t
@@ -461,6 +468,7 @@ class SimpleTrainer:
         self._call_callbacks("on_validation_epoch_start", self)
 
         total_val_loss = None
+        extra_losses = {}  # further val_loss_* outputs of the model, only logged
         num_val_batches = 0
         in_flight = deque()
 
@@ -483,6 +491,9 @@ class SimpleTrainer:
                 total_val_loss = (
                     val_loss if total_val_loss is None else (total_val_loss + val_loss)
                 )
+                for key, value in outputs.items():
+                    if key.startswith("val_loss_"):
+                        extra_losses[key] = extra_losses.get(key, 0.0) + value
                 num_val_batches += 1
 
                 self._call_callbacks(
@@ -509,7 +520,14 @@ class SimpleTrainer:
 
         self.callback_metrics["val_loss_epoch"] = mean_val_loss
         self._log_metrics(
-            {"val_loss_epoch": mean_val_loss, "epoch": self.current_epoch},
+            {
+                "val_loss_epoch": mean_val_loss,
+                "epoch": self.current_epoch,
+                **{
+                    k: self._mean_over_ranks(v / num_val_batches)
+                    for k, v in extra_losses.items()
+                },
+            },
             step=self.global_step,
         )
 

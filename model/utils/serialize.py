@@ -13,6 +13,7 @@ from torch import nn
 from ..config import ModelConfig
 from ..model import NNUEModel
 from ..modules.stack_table import table_to_str
+from ..modules.stacked_linear import split_subnets
 
 
 def ascii_hist(name, x, bins=7):
@@ -69,6 +70,7 @@ def get_histogram_callback(hist_title: str, verbose: bool):
 VERSION = 0x6A448AFA
 
 STACK_TABLE_HASH = 0x5A7AB1E5
+SUBNETS_HASH = 0x9E3779B9
 DEFAULT_DESCRIPTION = "Network trained with the https://github.com/official-stockfish/nnue-pytorch trainer."
 
 
@@ -117,7 +119,9 @@ class NNUEWriter:
         layer_stacks = model.layer_stacks
 
         # 1. Plaintext header
-        self.write_header(model, fc_hash ^ STACK_TABLE_HASH, description)
+        self.write_header(
+            model, fc_hash ^ STACK_TABLE_HASH ^ self.subnets_hash(model), description
+        )
 
         self.int32(STACK_TABLE_HASH)
         self.int32(layer_stacks.raw_count)
@@ -134,16 +138,17 @@ class NNUEWriter:
         for bucket, (l1, l2, output) in enumerate(
             layer_stacks.get_coalesced_layer_stacks()
         ):
-            self.int32(fc_hash)  # FC layers hash
-            self.write_fc_layer(
-                model, l1, layer_stacks.l1.layer_key, f"bucket {bucket}"
-            )
-            self.write_fc_layer(
-                model, l2, layer_stacks.l2.layer_key, f"bucket {bucket}"
-            )
-            self.write_fc_layer(
-                model, output, layer_stacks.output.layer_key, f"bucket {bucket}"
-            )
+            # The subnets of a stack follow each other, each like the stack of a single net
+            n = layer_stacks.num_subnets
+            for i, layers in enumerate(
+                zip(*(split_subnets(layer, n) for layer in (l1, l2, output)))
+            ):
+                desc = f"bucket {bucket}" + (f" subnet {i}" if n > 1 else "")
+                self.int32(fc_hash)  # FC layers hash
+                for layer, stacked in zip(
+                    layers, (layer_stacks.l1, layer_stacks.l2, layer_stacks.output)
+                ):
+                    self.write_fc_layer(model, layer, stacked.layer_key, desc)
 
     @property
     def buf(self) -> bytearray:
@@ -157,21 +162,21 @@ class NNUEWriter:
         prev_hash ^= model.L1 * 2
 
         # Fully connected layers
-        layers = [
-            model.layer_stacks.l1.linear,
-            model.layer_stacks.l2.linear,
-            model.layer_stacks.output.linear,
-        ]
-        for layer in layers:
+        for out_features in (model.L2, model.L3, 1):
             layer_hash = 0xCC03DAE4
-            layer_hash += layer.out_features // model.num_ls_buckets
+            layer_hash += out_features
             layer_hash ^= prev_hash >> 1
             layer_hash ^= (prev_hash << 31) & 0xFFFFFFFF
-            if layer.out_features // model.num_ls_buckets != 1:
+            if out_features != 1:
                 # Clipped ReLU hash
                 layer_hash = (layer_hash + 0x538D24C7) & 0xFFFFFFFF
             prev_hash = layer_hash
         return layer_hash
+
+    @staticmethod
+    def subnets_hash(model: NNUEModel) -> int:
+        """Zero for a single subnet, whose format is unchanged."""
+        return ((model.num_subnets - 1) * SUBNETS_HASH) & 0xFFFFFFFF
 
     def write_header(self, model: NNUEModel, fc_hash: int, description: str) -> None:
         self.int32(VERSION)  # version
@@ -276,7 +281,11 @@ class NNUEReader:
         fc_hash = NNUEWriter.fc_hash(self.model)
         ls = self.model.layer_stacks
         expected = (
-            fc_hash ^ self.model.feature_hash ^ (config.L1 * 2) ^ STACK_TABLE_HASH
+            fc_hash
+            ^ self.model.feature_hash
+            ^ (config.L1 * 2)
+            ^ STACK_TABLE_HASH
+            ^ NNUEWriter.subnets_hash(self.model)
         )
         if header_hash != expected:
             raise ValueError(f"Expected: {expected:x}, got: {header_hash:x}")
@@ -296,17 +305,16 @@ class NNUEReader:
             self.model.layer_stacks.l2,
             self.model.layer_stacks.output,
         ]
-        num_ls_buckets = self.model.num_ls_buckets
+        # Rows are ordered by stack, then subnet
+        num_nets = self.model.num_ls_buckets * self.model.num_subnets
         l_w_slices = [
-            torch.chunk(layer.linear.weight.data, num_ls_buckets, dim=0)
-            for layer in layers
+            torch.chunk(layer.linear.weight.data, num_nets, dim=0) for layer in layers
         ]
         l_b_slices = [
-            torch.chunk(layer.linear.bias.data, num_ls_buckets, dim=0)
-            for layer in layers
+            torch.chunk(layer.linear.bias.data, num_nets, dim=0) for layer in layers
         ]
 
-        for b in range(num_ls_buckets):
+        for b in range(num_nets):
             self.read_int32(fc_hash)  # FC layers hash
             for layer_idx in range(len(layers)):
                 self.read_fc_layer(
