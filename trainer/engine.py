@@ -332,7 +332,24 @@ class SimpleTrainer:
         self._call_callbacks("on_train_end", self)
         self._call_callbacks("on_fit_end", self)
 
+    def _check_anchor(self):
+        """The anchor weights are taken at step 0 and are not part of checkpoints."""
+        anchor_wd = float(getattr(self.model.config, "anchor_wd", 0.0))
+        if (
+            anchor_wd > 0.0
+            and self.global_step > 0
+            and not getattr(self, "_anchor_groups", None)
+        ):
+            raise RuntimeError(
+                f"Resumed at step {self.global_step} with --anchor-wd={anchor_wd}, but the anchor weights are "
+                "not in the checkpoint: training would go on without the anchor. Restart this stage from "
+                "its initial model (--resume-from-model). With nettest: delete the run directory of this "
+                "step (scratch/<step sha>/run), then run it again."
+            )
+
     def _train_epoch(self, train_loader):
+        self._check_anchor()
+
         # Step epoch-interval schedulers (e.g. StepLR) once per epoch.
         # Epoch-end checkpoints are one step behind, so this also covers resuming.
         for sch in self._schedulers:
